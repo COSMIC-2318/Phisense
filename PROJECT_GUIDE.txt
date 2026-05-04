@@ -1,0 +1,498 @@
+================================================================================
+  PhishSense - Path B: Attachment URL Extraction Module
+  Detailed Project Guide
+================================================================================
+
+1. PROJECT OVERVIEW
+================================================================================
+
+PhishSense is a multimodal phishing detection pipeline built as a final year
+B.Tech project. Path B is Stage 3 of this pipeline. Its sole responsibility is
+to extract URLs from email attachments — PDF files, Word documents (DOCX), and
+images (PNG, JPG, etc.).
+
+Path B does NOT classify or score URLs. It only extracts and returns them in a
+clean, deduplicated, normalized list. The downstream stages of the PhishSense
+pipeline handle the actual phishing detection.
+
+Key design principles:
+  - Pure extraction only — no ML models in this module
+  - Errors never crash the pipeline — they are caught, logged, and returned
+  - Every extractor returns the same standardized output format
+  - All URLs are normalized (lowercased, trailing slashes stripped)
+  - Duplicate URLs are removed while preserving discovery order
+
+
+2. REQUIREMENTS
+================================================================================
+
+Python version: 3.10 or higher
+
+Python packages:
+  pip install pdfplumber PyMuPDF python-docx Pillow opencv-python-headless \
+              pytesseract numpy pytest
+
+System dependency:
+  Tesseract OCR engine (required for image-based URL extraction)
+
+  Install via conda:
+    conda install -c conda-forge tesseract
+
+  Install via Homebrew (macOS):
+    brew install tesseract
+
+  Install via apt (Ubuntu/Debian):
+    sudo apt install tesseract-ocr
+
+  After installing, set the TESSDATA_PREFIX environment variable if needed:
+    export TESSDATA_PREFIX=/path/to/tessdata/
+
+
+3. PROJECT STRUCTURE
+================================================================================
+
+path_b/
+  __init__.py
+  dispatcher.py                  <-- Entry point: detects file type, routes
+  extractors/
+    __init__.py
+    pdf_extractor.py             <-- Extracts URLs from PDF files
+    docx_extractor.py            <-- Extracts URLs from DOCX files
+    image_extractor.py           <-- Extracts URLs from image files via OCR
+  utils/
+    __init__.py
+    url_utils.py                 <-- URL regex, normalization, deduplication
+    image_preprocess.py          <-- Image cleanup pipeline for better OCR
+
+tests/
+  __init__.py
+  test_dispatcher.py             <-- Dispatcher routing + integration tests
+  test_pdf.py                    <-- PDF extractor tests
+  test_docx.py                   <-- DOCX extractor tests
+  test_image.py                  <-- Image extractor tests
+  test_image_preprocess.py       <-- Image preprocessing tests
+  test_url_utils.py              <-- URL utility tests
+
+
+4. HOW TO USE
+================================================================================
+
+4.1 Basic usage — The Dispatcher (Recommended)
+-----------------------------------------------
+
+The dispatcher is the single entry point. Pass it a file path, and it
+automatically detects the file type and routes to the correct extractor.
+
+    from path_b.dispatcher import dispatch
+
+    result = dispatch("/path/to/email_attachment.pdf")
+
+    print(result["all_urls"])   # List of extracted URLs
+    print(result["source"])     # Which extractor handled it
+    print(result["errors"])     # Any non-fatal errors
+
+Supported file extensions:
+  - PDF:    .pdf
+  - DOCX:   .docx
+  - Images: .png, .jpg, .jpeg, .bmp, .tiff, .tif, .gif, .webp
+
+
+4.2 Using individual extractors directly
+-----------------------------------------
+
+You can also call each extractor independently:
+
+  PDF:
+    from path_b.extractors.pdf_extractor import extract_from_pdf
+    result = extract_from_pdf("/path/to/file.pdf")
+
+  DOCX:
+    from path_b.extractors.docx_extractor import extract_from_docx
+    result = extract_from_docx("/path/to/file.docx")
+
+  Image (from file path):
+    from path_b.extractors.image_extractor import extract_from_image_file
+    result = extract_from_image_file("/path/to/screenshot.png")
+
+  Image (from PIL Image object, e.g. an image extracted from a PDF):
+    from PIL import Image
+    from path_b.extractors.image_extractor import extract_from_image
+    img = Image.open("/path/to/screenshot.png")
+    result = extract_from_image(img)
+
+
+4.3 Processing multiple attachments
+-------------------------------------
+
+    from path_b.dispatcher import dispatch
+
+    attachments = [
+        "/path/to/invoice.pdf",
+        "/path/to/document.docx",
+        "/path/to/screenshot.png",
+    ]
+
+    all_results = []
+    for file_path in attachments:
+        result = dispatch(file_path)
+        all_results.append(result)
+        print(f"{file_path} -> {len(result['all_urls'])} URLs found")
+
+
+5. INPUT
+================================================================================
+
+Input: A string containing the absolute or relative file path to an attachment.
+
+    dispatch("/home/user/attachments/invoice.pdf")
+    dispatch("./downloads/report.docx")
+    dispatch("screenshots/phish_email.png")
+
+The file must exist on disk. If the file does not exist, the module returns
+an error in the output (it does NOT raise an exception).
+
+Supported input file types and what each extractor does:
+
+  PDF (.pdf):
+    Layer 1 - pdfplumber: Extracts visible text from each page and runs URL
+              regex matching. Also reads hyperlink annotations (clickable links
+              that may not appear in the visible text).
+    Layer 2 - PyMuPDF (fitz): Extracts embedded images from the PDF, then
+              passes each image through the image extractor (OCR) to find
+              URLs hidden inside images within the PDF.
+
+  DOCX (.docx):
+    Layer 1 - python-docx paragraphs: Reads all paragraph text and runs URL
+              regex matching.
+    Layer 2 - python-docx relationships: Reads the document's internal
+              relationship table to find hyperlink targets (the actual URL
+              behind "Click Here" text).
+
+  Images (.png, .jpg, .jpeg, .bmp, .tiff, .tif, .gif, .webp):
+    Step 1 - Preprocessing: Converts to grayscale, upscales small images to
+             minimum 300 DPI equivalent, applies Otsu binary thresholding,
+             and deskews rotated text.
+    Step 2 - OCR: Runs Tesseract OCR to convert image pixels to text.
+    Step 3 - Noise filter: Removes OCR garbage lines (under 4 characters).
+    Step 4 - URL regex: Extracts URLs from the cleaned OCR text.
+
+
+6. OUTPUT
+================================================================================
+
+Every extractor and the dispatcher return the same dictionary format:
+
+    {
+        "all_urls": list[str],     # Deduplicated, normalized URLs
+        "source":   str,           # "pdf" | "docx" | "image"
+        "errors":   list[str]      # Non-fatal errors (empty if clean)
+    }
+
+6.1 Output fields explained
+-----------------------------
+
+  all_urls:
+    A Python list of strings. Each string is a URL that was found in the file.
+    URLs are normalized: lowercased, trailing slashes stripped. If a bare
+    "www.example.com" URL is found, it is prefixed with "http://".
+    Duplicates are removed (even if they differ by case or trailing slash).
+    Order is preserved — first occurrence wins.
+
+    Example: ["https://example.com/login", "http://malware.test/payload"]
+
+  source:
+    A string indicating which extractor processed the file.
+    Values: "pdf", "docx", or "image"
+
+  errors:
+    A Python list of strings. Each string describes a non-fatal error that
+    occurred during extraction. If extraction was fully successful, this
+    list is empty [].
+
+    Examples of errors:
+      - "pdfplumber: ..."     (encrypted or corrupted PDF)
+      - "fitz: ..."           (PyMuPDF could not read the file)
+      - "docx: ..."           (corrupted or invalid DOCX)
+      - "image: ..."          (image could not be opened or OCR failed)
+
+6.2 Output examples
+---------------------
+
+  Successful PDF extraction:
+    {
+        "all_urls": [
+            "https://example.com/login",
+            "https://phishing-site.com/steal-creds",
+            "http://tracking.example.org/pixel"
+        ],
+        "source": "pdf",
+        "errors": []
+    }
+
+  Successful DOCX extraction:
+    {
+        "all_urls": [
+            "https://example.com/document",
+            "https://hidden-redirect.com/malware"
+        ],
+        "source": "docx",
+        "errors": []
+    }
+
+  Successful image extraction:
+    {
+        "all_urls": [
+            "https://fake-bank.com/login"
+        ],
+        "source": "image",
+        "errors": []
+    }
+
+  Encrypted PDF (graceful failure):
+    {
+        "all_urls": [],
+        "source": "pdf",
+        "errors": [
+            "pdfplumber: file has not been decrypted",
+            "fitz: document closed or encrypted"
+        ]
+    }
+
+  Corrupted DOCX:
+    {
+        "all_urls": [],
+        "source": "docx",
+        "errors": ["docx: Package not found at '/path/to/bad.docx'"]
+    }
+
+  File does not exist:
+    {
+        "all_urls": [],
+        "source": "pdf",
+        "errors": ["pdfplumber: ...", "fitz: ..."]
+    }
+
+  Unsupported file type:
+    {
+        "all_urls": [],
+        "source": "csv",
+        "errors": ["Unsupported file type: .csv"]
+    }
+
+
+7. HOW EACH EXTRACTOR WORKS (DETAILED)
+================================================================================
+
+7.1 PDF Extractor (pdf_extractor.py)
+--------------------------------------
+
+  Input:  file_path (str) — path to a .pdf file
+  Output: standard output dict
+
+  Extraction process:
+    1. Layer 1 — Text + Hyperlinks (pdfplumber):
+       - Opens the PDF with pdfplumber
+       - For each page:
+         a. Extracts visible text via page.extract_text()
+         b. Runs URL regex on the text to find inline URLs
+         c. Reads page.hyperlinks to find annotated URI links
+            (these are clickable links that may say "Click Here"
+            but point to a hidden URL)
+       - If the PDF is encrypted, pdfplumber raises an exception
+         which is caught and logged
+
+    2. Layer 2 — Embedded Images (PyMuPDF / fitz):
+       - Opens the PDF with PyMuPDF
+       - For each page, calls page.get_images() to list embedded images
+       - For each image:
+         a. Extracts the raw image bytes via doc.extract_image(xref)
+         b. Converts to a PIL Image
+         c. Passes to image_extractor.extract_from_image() for OCR
+         d. Collects any URLs found in the image
+       - If the PDF is encrypted, fitz raises an exception which is
+         caught and logged
+
+    3. Merges all URLs from both layers
+    4. Runs deduplicate_urls() to normalize and remove duplicates
+    5. Returns the standard output dict
+
+  Why two layers?
+    Phishing PDFs often contain URLs in three places:
+    - Visible text (caught by Layer 1 regex)
+    - Hidden hyperlink annotations (caught by Layer 1 hyperlinks)
+    - Screenshots or images of URLs (caught by Layer 2 OCR)
+
+7.2 DOCX Extractor (docx_extractor.py)
+----------------------------------------
+
+  Input:  file_path (str) — path to a .docx file
+  Output: standard output dict
+
+  Extraction process:
+    1. Layer 1 — Paragraph Text (python-docx):
+       - Opens the DOCX with python-docx
+       - Iterates through doc.paragraphs
+       - Runs URL regex on each paragraph's text
+
+    2. Layer 2 — Hyperlink Relationships (python-docx):
+       - Reads doc.part.rels (the internal relationship table)
+       - Filters for relationships where "hyperlink" appears in
+         the relationship type string
+       - Only includes external hyperlinks (rel.is_external == True)
+       - Extracts the target URL (rel.target_ref)
+
+    3. Merges all URLs from both layers
+    4. Runs deduplicate_urls() to normalize and remove duplicates
+    5. Returns the standard output dict
+
+  Why two layers?
+    In DOCX files, a hyperlink like "Click Here" stores the display
+    text in the paragraph but the actual URL in the relationship table.
+    Layer 1 catches URLs typed directly in text; Layer 2 catches the
+    hidden targets behind clickable text.
+
+7.3 Image Extractor (image_extractor.py)
+------------------------------------------
+
+  Input:  PIL Image object (or file path via extract_from_image_file)
+  Output: standard output dict
+
+  Extraction process:
+    1. Preprocessing (image_preprocess.py):
+       a. Convert to grayscale
+       b. Upscale if either dimension is below 300px (preserves aspect ratio)
+       c. Apply Otsu thresholding — converts to pure black/white binary image
+       d. Deskew — corrects rotated text using cv2.moments
+
+    2. OCR via Tesseract:
+       - Runs pytesseract.image_to_string() on the preprocessed image
+
+    3. Noise filtering:
+       - Removes lines shorter than 4 characters (OCR artifacts like
+         "|", "~", "..", stray characters)
+
+    4. URL regex matching on the cleaned text
+
+    5. Runs deduplicate_urls() and returns the standard output dict
+
+  Why preprocessing?
+    Raw images often have noise, low resolution, or skewed text that
+    makes OCR unreliable. The preprocessing pipeline significantly
+    improves Tesseract's accuracy on real-world phishing screenshots.
+
+
+8. URL UTILITIES (url_utils.py)
+================================================================================
+
+  URL_PATTERN:
+    A compiled regex that matches URLs starting with http://, https://, or www.
+    Handles ports, paths, query strings, subdomains, and country-code TLDs.
+
+  normalize_url(url: str) -> str:
+    - Converts to lowercase
+    - Strips trailing slashes
+    - Prepends "http://" to bare "www." URLs
+
+  deduplicate_urls(urls: list[str]) -> list[str]:
+    - Normalizes each URL
+    - Removes duplicates (even if they differ by case or trailing slash)
+    - Preserves the order of first occurrence
+
+
+9. ERROR HANDLING
+================================================================================
+
+Path B is designed to never crash the pipeline. Every possible failure is
+caught and returned in the "errors" list:
+
+  - Encrypted PDFs: Both pdfplumber and PyMuPDF fail gracefully. The errors
+    list will contain messages from both libraries. The URL list will be empty.
+
+  - Corrupted files: Invalid PDFs, DOCXs, or images produce an error message
+    but do not raise exceptions.
+
+  - Missing files: If the file path does not exist, the extractor catches the
+    file-not-found error and returns it in the errors list.
+
+  - OCR failures: If Tesseract is not installed or fails, the error is caught
+    and reported. Other extraction layers (text, hyperlinks) still work.
+
+  - Unsupported file types: The dispatcher returns an error message identifying
+    the unsupported extension.
+
+In all error cases, the function returns a valid output dict — never None,
+never an exception.
+
+
+10. RUNNING TESTS
+================================================================================
+
+Run the full test suite (90 tests):
+
+    TESSDATA_PREFIX=/path/to/tessdata python -m pytest tests/ -v
+
+Run tests for a specific module:
+
+    python -m pytest tests/test_pdf.py -v
+    python -m pytest tests/test_docx.py -v
+    python -m pytest tests/test_image.py -v
+    python -m pytest tests/test_dispatcher.py -v
+    python -m pytest tests/test_url_utils.py -v
+    python -m pytest tests/test_image_preprocess.py -v
+
+Run only the integration test (all 3 extractors end-to-end):
+
+    TESSDATA_PREFIX=/path/to/tessdata python -m pytest \
+        tests/test_dispatcher.py::TestIntegrationAllExtractors -v -s
+
+Note: Image-related tests require Tesseract to be installed and the
+TESSDATA_PREFIX environment variable to be set. Tests that need Tesseract
+are automatically skipped if it is not available.
+
+Test breakdown:
+  test_url_utils.py          — 19 tests (regex, normalization, deduplication)
+  test_image_preprocess.py   — 15 tests (grayscale, upscale, threshold, deskew)
+  test_pdf.py                — 14 tests (text, hyperlinks, images, encrypted)
+  test_docx.py               — 14 tests (paragraphs, rels, corrupted)
+  test_image.py              — 15 tests (OCR, noise filter, mocked + real)
+  test_dispatcher.py         — 13 tests (routing, contracts, integration)
+  Total                      — 90 tests
+
+
+11. INTEGRATION WITH THE PHISHSENSE PIPELINE
+================================================================================
+
+Path B is designed to be called by the upstream pipeline stages. The typical
+flow is:
+
+    Email arrives
+        |
+        v
+    Stage 1-2: Email parsing, header analysis
+        |
+        v
+    Stage 3 (Path B): Attachment URL extraction   <-- THIS MODULE
+        |
+        v
+    Stage 4+: URL analysis, phishing scoring, classification
+
+To integrate Path B into the pipeline:
+
+    from path_b.dispatcher import dispatch
+
+    def process_attachment(file_path: str) -> list[str]:
+        """Extract URLs from an email attachment for phishing analysis."""
+        result = dispatch(file_path)
+
+        if result["errors"]:
+            for error in result["errors"]:
+                logging.warning("Extraction issue: %s", error)
+
+        return result["all_urls"]
+
+The returned URL list can then be passed to the next stage for threat scoring.
+
+
+================================================================================
+  End of Guide
+================================================================================
